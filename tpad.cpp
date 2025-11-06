@@ -1,105 +1,175 @@
+/**
+ * @file tpad.cpp
+ * @brief Implementation of touch pad abstraction layer
+ * @author Michael Flaga, michael@flaga.net
+ */
+
 #include "Arduino.h"
 #include "tpad.h"
 #include <avr/pgmspace.h>
 
+// ========== Constructor / Destructor ==========
+
 tpad::tpad() {
+  // Constructor - no initialization needed here
 }
 
 tpad::~tpad() {
+  // Destructor - no cleanup needed
 }
 
-void tpad::begin(int IRQpin) {
-  interruptPin = IRQpin;
-  
-  for (int index = 0; index < LENGTH_OF_ARRAY(chips); index++) {
-    Serial.print("Initializing MPR #");
-    Serial.print(index);
-    Serial.println();
+// ========== Initialization ==========
 
-    if (!chips[index].device.begin(chips[index].address)) {
-      Serial.println("error setting up MPR121");
-      switch (chips[index].device.getError()) {
+/**
+ * @brief Initialize all MPR121 touch sensor chips
+ * @param irqPin Digital pin connected to MPR121 interrupt line
+ *
+ * Initializes each chip with its configuration, sets touch/release thresholds,
+ * and performs an initial data update. Will halt execution if any chip fails.
+ */
+void tpad::begin(uint8_t irqPin) {
+  interruptPin = irqPin;
+
+  const uint8_t numChips = LENGTH_OF_ARRAY(chips);
+
+  for (uint8_t chipIndex = 0; chipIndex < numChips; chipIndex++) {
+    Serial.print(F("  Initializing MPR121 #"));
+    Serial.print(chipIndex);
+    Serial.print(F(" at I2C address 0x"));
+    Serial.print(chips[chipIndex].address, HEX);
+    Serial.print(F("... "));
+
+    // Attempt to initialize the chip
+    if (!chips[chipIndex].device.begin(chips[chipIndex].address)) {
+      Serial.println(F("FAILED"));
+      Serial.print(F("  Error: "));
+
+      // Report specific error
+      switch (chips[chipIndex].device.getError()) {
         case NO_ERROR:
-          Serial.println("no error");
+          Serial.println(F("No error reported (unexpected)"));
           break;
         case ADDRESS_UNKNOWN:
-          Serial.println("incorrect address");
+          Serial.println(F("Incorrect I2C address or chip not responding"));
           break;
         case READBACK_FAIL:
-          Serial.println("readback failure");
+          Serial.println(F("Readback verification failed"));
           break;
         case OVERCURRENT_FLAG:
-          Serial.println("overcurrent on REXT pin");
+          Serial.println(F("Overcurrent detected on REXT pin"));
           break;
         case OUT_OF_RANGE:
-          Serial.println("electrode out of range");
+          Serial.println(F("Electrode configuration out of range"));
           break;
         case NOT_INITED:
-          Serial.println("not initialised");
+          Serial.println(F("Device not properly initialized"));
           break;
         default:
-          Serial.println("unknown error");
+          Serial.println(F("Unknown error"));
           break;
       }
-      while (1);
+
+      Serial.println(F("\n*** HALTED: Cannot continue without all touch sensors ***"));
+      Serial.println(F("*** Check I2C connections and addresses ***"));
+
+      // Flash LED if available to indicate error
+      pinMode(LED_BUILTIN, OUTPUT);
+      while (1) {
+        digitalWrite(LED_BUILTIN, HIGH);
+        delay(100);
+        digitalWrite(LED_BUILTIN, LOW);
+        delay(100);
+      }
     }
 
-    // pin 4 is the MPR121 interrupt on the Bare Touch Board
-    chips[index].device.setInterruptPin(interruptPin);
+    Serial.println(F("OK"));
 
-    for (unsigned char channel = 0; channel < numElectrodes; channel++) {
+    // Configure interrupt pin
+    chips[chipIndex].device.setInterruptPin(interruptPin);
 
-      // this is the touch threshold - setting it low makes it more like a proximity trigger
-      // default value is 40 for touch
-      chips[index].device.setTouchThreshold(channel, chips[index].tthresh[channel]);
+    // Set touch and release thresholds for each electrode
+    for (uint8_t electrode = 0; electrode < NUM_ELECTRODES; electrode++) {
+      // Touch threshold: lower values = more sensitive (default is 40)
+      chips[chipIndex].device.setTouchThreshold(
+        electrode,
+        chips[chipIndex].touchThreshold[electrode]
+      );
 
-      // this is the release threshold - must ALWAYS be smaller than the touch threshold
-      // default value is 20 for touch
-      chips[index].device.setReleaseThreshold(channel, chips[index].rthresh[channel]);
+      // Release threshold: must be < touch threshold (default is 20)
+      chips[chipIndex].device.setReleaseThreshold(
+        electrode,
+        chips[chipIndex].releaseThreshold[electrode]
+      );
     }
 
-    // initial data update
-    chips[index].device.updateTouchData();
+    // Perform initial data update
+    chips[chipIndex].device.updateTouchData();
   }
-
 }
 
-int tpad::scan(int targetButton) {
-  // Scan capacitive touch sensors for new input.
+// ========== Touch Scanning ==========
 
-  if (::digitalRead(interruptPin)) {
+/**
+ * @brief Scan all touch pads for events on target button
+ * @param targetButton Identifier of the button to monitor
+ * @return Positive value if target button touched, negative if released, 0 if no event
+ *
+ * This function is non-blocking and should be called repeatedly in the main loop.
+ * It checks the interrupt pin first to avoid unnecessary I2C communication.
+ */
+int tpad::scan(uint8_t targetButton) {
+  // Quick exit if interrupt pin is high (no touch events pending)
+  if (digitalRead(interruptPin)) {
     return 0;
   }
 
-  
-  for (int index = 0; index < LENGTH_OF_ARRAY(chips); index++) {
-    if (chips[index].device.touchStatusChanged()) {
-      chips[index].device.updateTouchData();
-      for (uint8_t electrode = 0; electrode < numElectrodes; electrode++) {
-        if (chips[index].device.isNewTouch(electrode)) {
-          Serial.print("device ");
-          Serial.print(index, DEC);
-          Serial.print(" electrode ");
-          Serial.print(electrode, DEC);
-          Serial.print(" Identifier 0x");
-          Serial.print(chips[index].identifier[electrode], DEC);
-          Serial.println(" was just touched!");
-          if (chips[index].identifier[electrode] == targetButton) {
-            return +targetButton;
-          }
+  // Check each chip for touch status changes
+  const uint8_t numChips = LENGTH_OF_ARRAY(chips);
 
-        } else if (chips[index].device.isNewRelease(electrode)) {
-          Serial.print("device ");
-          Serial.print(index, DEC);
-          Serial.print(" electrode ");
-          Serial.print(electrode, DEC);
-          Serial.println(" was just released.");
-          if (chips[index].identifier[electrode] == targetButton) {
-            return -targetButton;
-          }
+  for (uint8_t chipIndex = 0; chipIndex < numChips; chipIndex++) {
+    if (!chips[chipIndex].device.touchStatusChanged()) {
+      continue;  // No change on this chip, skip to next
+    }
+
+    // Update touch data from this chip
+    chips[chipIndex].device.updateTouchData();
+
+    // Check each electrode for new touch or release events
+    for (uint8_t electrode = 0; electrode < NUM_ELECTRODES; electrode++) {
+      uint8_t buttonId = chips[chipIndex].identifier[electrode];
+
+      if (chips[chipIndex].device.isNewTouch(electrode)) {
+        // New touch detected
+        TPAD_DEBUG_PRINT(F("Chip "));
+        TPAD_DEBUG_PRINT(chipIndex);
+        TPAD_DEBUG_PRINT(F(" electrode "));
+        TPAD_DEBUG_PRINT(electrode);
+        TPAD_DEBUG_PRINT(F(" (ID "));
+        TPAD_DEBUG_PRINT(buttonId);
+        TPAD_DEBUG_PRINTLN(F(") touched"));
+
+        // Return positive value if it's the target button
+        if (buttonId == targetButton) {
+          return targetButton;
+        }
+      }
+      else if (chips[chipIndex].device.isNewRelease(electrode)) {
+        // New release detected
+        TPAD_DEBUG_PRINT(F("Chip "));
+        TPAD_DEBUG_PRINT(chipIndex);
+        TPAD_DEBUG_PRINT(F(" electrode "));
+        TPAD_DEBUG_PRINT(electrode);
+        TPAD_DEBUG_PRINT(F(" (ID "));
+        TPAD_DEBUG_PRINT(buttonId);
+        TPAD_DEBUG_PRINTLN(F(") released"));
+
+        // Return negative value if it's the target button
+        if (buttonId == targetButton) {
+          return -targetButton;
         }
       }
     }
   }
-  return 0;
+
+  return 0;  // No target button event detected
 }
